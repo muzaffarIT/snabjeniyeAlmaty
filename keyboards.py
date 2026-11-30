@@ -15,7 +15,7 @@ def admin_menu():
         keyboard=[
             [KeyboardButton(text="➕ Создать заявку")],
             [KeyboardButton(text="📄 Заявки моего филиала")],
-            [KeyboardButton(text="ℹ️ Помощь")],
+            [KeyboardButton(text="📖 Инструкция")],
         ],
         resize_keyboard=True,
         input_field_placeholder="Выберите действие…",
@@ -39,7 +39,7 @@ def izzat_menu():
             ],
             [
                 KeyboardButton(text="📊 Экспорт в Excel"),
-                KeyboardButton(text="ℹ️ Помощь"),
+                KeyboardButton(text="📖 Инструкция"),
             ],
         ],
         resize_keyboard=True,

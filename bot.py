@@ -8,13 +8,17 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
     CallbackQuery,
     ForceReply,
     FSInputFile,
     Message,
+    ReplyKeyboardRemove,
 )
 
 from config import BOT_TOKEN, IZZAT_IDS, GROUP_ID, BRANCHES, CATEGORIES, URGENCY
+from guides import ADMIN_GUIDE, STAFF_GUIDE
 from database import (
     add_done_prompt,
     add_request,
@@ -137,6 +141,49 @@ def human_age(created_at: str) -> str:
     return f"{days} дн назад"
 
 
+# ================== ГРУППА: ТОЛЬКО СТАТУСЫ ЗАЯВОК ==================
+# Заявки, меню и команды — только в личном чате с ботом. В группе работают кнопки
+# статуса под карточками и фото выполненной работы ответом на сообщение бота
+# (done_prompt ниже). На команды и кнопки меню бот отвечает подсказкой и убирает
+# застрявшую клавиатуру меню; обычную переписку в группе не трогает.
+# Эти обработчики стоят первыми, чтобы групповые сообщения не дошли до остальных.
+
+MENU_TEXTS = {
+    button.text
+    for keyboard in (admin_menu(), izzat_menu())
+    for row in keyboard.keyboard
+    for button in row
+} | {"ℹ️ Помощь"}  # старая кнопка — у кого-то ещё осталась клавиатура с ней
+
+
+async def group_message(message: Message) -> bool:
+    if message.chat.type == "private":
+        return False
+    return not await reply_to_done_prompt(message)
+
+
+@dp.message(group_message)
+async def in_group(message: Message):
+    text = (message.text or "").strip()
+    me = await bot.me()
+    if text.startswith("/"):
+        command = text.split()[0]
+        if "@" in command and command.split("@", 1)[1].lower() != (me.username or "").lower():
+            return  # команда другому боту
+    elif text not in MENU_TEXTS:
+        return
+    await message.reply(
+        "🤖 В группе команды не работают.\n"
+        f"Заявки и меню — только в личном чате с ботом: @{me.username}",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@dp.callback_query(F.message.chat.type != "private", ~F.data.startswith(("work_", "done_")))
+async def in_group_callback(call: CallbackQuery):
+    await call.answer("Это действие — только в личном чате с ботом", show_alert=True)
+
+
 # ================== /START ==================
 
 @dp.message(Command("start"))
@@ -149,7 +196,7 @@ async def cmd_start(message: Message, state: FSMContext):
             "Вы вошли как <b>ответственный за снабжение</b>.\n"
             "Здесь вы видите все заявки филиалов, можете брать их в работу "
             "и закрывать.\n\n"
-            "📌 Подсказка: команда /help — описание всех кнопок.\n"
+            "📖 Как работать с заявками — кнопка «📖 Инструкция».\n"
             "Выберите действие в меню ниже ⬇️",
             reply_markup=izzat_menu(),
             parse_mode="HTML",
@@ -164,7 +211,8 @@ async def cmd_start(message: Message, state: FSMContext):
             "Это бот для подачи заявок снабжения по филиалам Алматы.\n\n"
             "Для начала выберите свой филиал — он сохранится, "
             "и в дальнейшем все ваши заявки будут автоматически "
-            "привязываться к нему.",
+            "привязываться к нему.\n\n"
+            "📖 Как пользоваться ботом — команда /help.",
             reply_markup=branches_kb(),
             parse_mode="HTML",
         )
@@ -174,7 +222,8 @@ async def cmd_start(message: Message, state: FSMContext):
         f"📋 <b>Главное меню</b>\n\n"
         f"📍 Ваш филиал: <b>{BRANCHES[branch_id]}</b>\n\n"
         "Чтобы создать заявку — нажмите «➕ Создать заявку».\n"
-        "Чтобы посмотреть свои заявки — «📄 Заявки моего филиала».",
+        "Чтобы посмотреть свои заявки — «📄 Заявки моего филиала».\n"
+        "Как правильно подавать заявки — «📖 Инструкция».",
         reply_markup=admin_menu(),
         parse_mode="HTML",
     )
@@ -183,41 +232,38 @@ async def cmd_start(message: Message, state: FSMContext):
 # ================== /HELP ==================
 
 @dp.message(Command("help"))
-@dp.message(F.text == "ℹ️ Помощь")
+@dp.message(F.text.in_({"📖 Инструкция", "ℹ️ Помощь"}))
 async def cmd_help(message: Message):
+    admin = is_admin(message.from_user.id)
+    await message.answer(
+        ADMIN_GUIDE if admin else STAFF_GUIDE,
+        parse_mode="HTML",
+        # у кого осталась старая клавиатура с «ℹ️ Помощь» — заменится на новую
+        reply_markup=main_menu_for(message.from_user.id)
+        if admin or get_user_branch(message.from_user.id) is not None
+        else None,
+    )
+
+
+# ================== /FILIAL ==================
+
+@dp.message(Command("filial"))
+async def cmd_filial(message: Message, state: FSMContext):
+    await state.clear()
     if is_admin(message.from_user.id):
-        text = (
-            "ℹ️ <b>Помощь — режим ответственного</b>\n\n"
-            "<b>➕ Создать заявку</b> — оформить заявку от любого филиала.\n"
-            "<b>🆕 Новые</b> — заявки, которые ещё не взяты в работу.\n"
-            "<b>🔄 В обработке</b> — заявки, которые уже решаются.\n"
-            "<b>✅ Решённые</b> — закрытые заявки.\n"
-            "<b>📍 По филиалу</b> — фильтр по филиалу.\n"
-            "<b>📦 По категории</b> — фильтр по категории.\n"
-            "<b>📊 Экспорт в Excel</b> — все заявки одним файлом.\n\n"
-            "<b>В группе</b> под каждой новой заявкой есть кнопка "
-            "«🔄 Взять в работу». После — «✅ Отметить как решённую»: бот попросит "
-            "<b>фото выполненной работы</b>, пришлите его ответом на сообщение бота — "
-            "тогда заявка закроется.\n"
-            "Автор заявки получит уведомление о смене статуса автоматически, "
-            "а при закрытии — и фото результата.\n\n"
-            "Команды: /start, /menu, /id, /cancel, /help"
+        await message.answer(
+            "Ответственный выбирает филиал при создании каждой заявки — "
+            "постоянный филиал не нужен.",
+            reply_markup=izzat_menu(),
         )
-    else:
-        text = (
-            "ℹ️ <b>Помощь</b>\n\n"
-            "<b>➕ Создать заявку</b> — оформить новую заявку:\n"
-            "  1. Категория\n"
-            "  2. Описание (что нужно)\n"
-            "  3. Фото / видео (по желанию)\n"
-            "  4. Срочность\n"
-            "  5. Подтверждение\n\n"
-            "<b>📄 Заявки моего филиала</b> — статус ваших заявок.\n\n"
-            "Когда заявку возьмут в работу или закроют — придёт уведомление, "
-            "при закрытии — с фото выполненной работы.\n\n"
-            "Команды: /start, /menu, /id, /cancel, /help"
-        )
-    await message.answer(text, parse_mode="HTML")
+        return
+    current = get_user_branch(message.from_user.id)
+    now = f"\nСейчас: <b>{BRANCHES.get(current, '—')}</b>" if current is not None else ""
+    await message.answer(
+        f"📍 <b>Выберите ваш филиал</b>{now}",
+        reply_markup=branches_kb(),
+        parse_mode="HTML",
+    )
 
 
 # ================== /ID ==================
@@ -898,17 +944,35 @@ async def fallback(message: Message, state: FSMContext):
     if await state.get_state() is not None:
         return
     await message.answer(
-        "Не понял команду. Откройте меню кнопкой ниже или напишите /help.",
+        "Не понял команду. Откройте меню кнопкой ниже или нажмите «📖 Инструкция».",
         reply_markup=main_menu_for(message.from_user.id),
     )
 
 
 # ================== RUN ==================
 
+async def setup_commands():
+    """Меню команд «/» — только в личном чате: в группе команды не работают."""
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Главное меню"),
+            BotCommand(command="help", description="📖 Инструкция"),
+            BotCommand(command="filial", description="Сменить филиал"),
+            BotCommand(command="cancel", description="Отменить заявку, которую заполняю"),
+            BotCommand(command="id", description="Мой Telegram ID"),
+        ],
+        scope=BotCommandScopeAllPrivateChats(),
+    )
+
+
 async def main():
     print("Bot starting…")
     me = await bot.get_me()
     print(f"Logged in as @{me.username} (id={me.id})")
+    try:
+        await setup_commands()
+    except Exception as e:
+        print("Меню команд не обновлено:", e)
     await dp.start_polling(bot)
 
 
