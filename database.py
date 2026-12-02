@@ -92,6 +92,64 @@ CREATE TABLE IF NOT EXISTS done_prompts (
 """)
 
 
+# Админы (ответственные за снабжение). Суперадмины — в config.py, тут их нет.
+# active = FALSE — убран командой /deladmin: строка остаётся, чтобы стартовый
+# список из config.py не вернул его при перезапуске.
+_exec("""
+CREATE TABLE IF NOT EXISTS admins (
+    user_id BIGINT PRIMARY KEY,
+    name TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    added_by BIGINT,
+    added_at TEXT
+)
+""")
+
+
+# ================== ADMINS ==================
+
+def seed_admins(admins: dict[int, str]):
+    """Стартовый список из config.py: добавляет только тех, кого в базе ещё не было."""
+    for user_id, name in admins.items():
+        _exec(
+            """
+            INSERT INTO admins (user_id, name, active, added_at) VALUES (%s, %s, TRUE, %s)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            (user_id, name, datetime.now().isoformat()),
+        )
+
+
+def add_admin(user_id: int, name: str, added_by: int):
+    _exec(
+        """
+        INSERT INTO admins (user_id, name, active, added_by, added_at) VALUES (%s, %s, TRUE, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE
+        SET name = EXCLUDED.name, active = TRUE,
+            added_by = EXCLUDED.added_by, added_at = EXCLUDED.added_at
+        """,
+        (user_id, name, added_by, datetime.now().isoformat()),
+    )
+
+
+def remove_admin(user_id: int) -> str | None:
+    """Имя убранного админа или None, если такого активного админа не было."""
+    row = _exec(
+        "UPDATE admins SET active = FALSE WHERE user_id = %s AND active RETURNING name",
+        (user_id,),
+        fetch="one",
+    )
+    return row[0] if row else None
+
+
+def list_admins() -> list[tuple[int, str]]:
+    """[(user_id, name)] активных админов."""
+    return [tuple(r) for r in _exec(
+        "SELECT user_id, name FROM admins WHERE active ORDER BY added_at, user_id",
+        fetch="all",
+    )]
+
+
 # ================== USERS ==================
 
 def set_user_branch(user_id: int, branch_id: int):
@@ -140,6 +198,20 @@ def update_status(req_id: int, status: str):
         "UPDATE requests SET status = %s WHERE id = %s",
         (status, req_id),
     )
+
+
+def take_request(req_id: int) -> bool:
+    """Новая → В обработке. False — уже взята (два админа нажали одновременно)."""
+    row = _exec(
+        """
+        UPDATE requests SET status = 'В обработке'
+        WHERE id = %s AND status = 'Новая'
+        RETURNING id
+        """,
+        (req_id,),
+        fetch="one",
+    )
+    return row is not None
 
 
 def close_request(req_id: int, photo_file_id: str) -> bool:
