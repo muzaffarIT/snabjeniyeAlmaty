@@ -19,11 +19,27 @@ def _parse_ids(raw: str) -> list[int]:
 
 BOT_TOKEN = _require("BOT_TOKEN")
 
-# Ответственные за снабжение (Telegram user IDs, через запятую)
-ADMIN_IDS = _parse_ids(_require("ADMIN_IDS"))
+# ================== АДМИНЫ И СУПЕРАДМИНЫ ==================
+#
+# Админ (ответственный за снабжение, АХО) — видит все заявки, берёт в работу,
+#   закрывает с фото, создаёт заявки за любой филиал, выгружает Excel.
+# Суперадмин — всё то же самое, плюс добавляет и убирает админов прямо в боте:
+#   /admins, /addadmin <ID> <имя>, /deladmin <ID>. Без правки Railway и кода.
+#
+# Суперадмины = ID из переменной ADMIN_IDS на Railway (там уже записаны прежние
+# ответственные, через запятую) + SUPERADMIN_EXTRA ниже.
+SUPERADMIN_EXTRA = [
+    1915995294,  # Олжас
+]
+SUPERADMIN_IDS = sorted(set(_parse_ids(os.getenv("ADMIN_IDS", ""))) | set(SUPERADMIN_EXTRA))
 
-# Backwards-compatible alias used across the codebase
-IZZAT_IDS = ADMIN_IDS
+# Админы на старте. Бот один раз записывает их в базу; дальше список ведут
+# суперадмины командами. Убранный командой админ при перезапуске НЕ возвращается.
+DEFAULT_ADMINS = {
+    7675779766: "Гани",
+    8540026815: "Амир",
+    7680874420: "Жасулан",
+}
 
 # ID группы снабжения (супергруппа)
 GROUP_ID = int(_require("GROUP_ID"))

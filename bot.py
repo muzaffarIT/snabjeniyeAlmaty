@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import re
 from datetime import datetime
 
@@ -10,16 +11,18 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BufferedInputFile,
     CallbackQuery,
     ForceReply,
-    FSInputFile,
     Message,
     ReplyKeyboardRemove,
 )
 
-from config import BOT_TOKEN, IZZAT_IDS, GROUP_ID, BRANCHES, CATEGORIES, URGENCY
-from guides import ADMIN_GUIDE, STAFF_GUIDE
+from config import BOT_TOKEN, SUPERADMIN_IDS, DEFAULT_ADMINS, GROUP_ID, BRANCHES, CATEGORIES, URGENCY
+from guides import ADMIN_GUIDE, STAFF_GUIDE, SUPERADMIN_GUIDE
 from database import (
+    add_admin,
     add_done_prompt,
     add_request,
     close_request,
@@ -31,8 +34,11 @@ from database import (
     get_requests_by_category,
     get_requests_by_status,
     get_user_branch,
+    list_admins,
+    remove_admin,
+    seed_admins,
     set_user_branch,
-    update_status,
+    take_request,
 )
 from keyboards import (
     admin_menu,
@@ -55,8 +61,22 @@ DESCRIPTION_MAX_LEN = 3500
 LIST_PREVIEW_LEN = 80
 
 
+# Админы из базы: {user_id: имя}. Меняются командами /addadmin и /deladmin,
+# поэтому проверка прав всегда через is_admin(), а не через список из config.
+_admins: dict[int, str] = {}
+
+
+def reload_admins() -> None:
+    _admins.clear()
+    _admins.update(dict(list_admins()))
+
+
+def is_superadmin(user_id: int) -> bool:
+    return user_id in SUPERADMIN_IDS
+
+
 def is_admin(user_id: int) -> bool:
-    return user_id in IZZAT_IDS
+    return is_superadmin(user_id) or user_id in _admins
 
 
 def main_menu_for(user_id: int):
@@ -193,7 +213,7 @@ async def cmd_start(message: Message, state: FSMContext):
     if is_admin(message.from_user.id):
         await message.answer(
             "👋 <b>Добро пожаловать в систему снабжения!</b>\n\n"
-            "Вы вошли как <b>ответственный за снабжение</b>.\n"
+            f"Вы вошли как <b>{'суперадмин' if is_superadmin(message.from_user.id) else 'ответственный за снабжение'}</b>.\n"
             "Здесь вы видите все заявки филиалов, можете брать их в работу "
             "и закрывать.\n\n"
             "📖 Как работать с заявками — кнопка «📖 Инструкция».\n"
@@ -235,8 +255,11 @@ async def cmd_start(message: Message, state: FSMContext):
 @dp.message(F.text.in_({"📖 Инструкция", "ℹ️ Помощь"}))
 async def cmd_help(message: Message):
     admin = is_admin(message.from_user.id)
+    guide = ADMIN_GUIDE if admin else STAFF_GUIDE
+    if is_superadmin(message.from_user.id):
+        guide += SUPERADMIN_GUIDE
     await message.answer(
-        ADMIN_GUIDE if admin else STAFF_GUIDE,
+        guide,
         parse_mode="HTML",
         # у кого осталась старая клавиатура с «ℹ️ Помощь» — заменится на новую
         reply_markup=main_menu_for(message.from_user.id)
@@ -272,8 +295,8 @@ async def cmd_filial(message: Message, state: FSMContext):
 async def cmd_id(message: Message):
     await message.answer(
         f"🆔 Ваш Telegram ID: <code>{message.from_user.id}</code>\n\n"
-        "💡 Сохраните его — этот ID нужен, чтобы вас добавили "
-        "в список ответственных за снабжение.",
+        "💡 Чтобы вас добавили в ответственные за снабжение, "
+        "перешлите этот номер суперадмину.",
         parse_mode="HTML",
     )
 
@@ -317,9 +340,150 @@ async def cb_cancel(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 
+# ================== СУПЕРАДМИН: СПИСОК АДМИНОВ ==================
+
+async def display_name(user_id: int) -> str:
+    """Имя из Telegram — если человек хоть раз писал боту, иначе пусто."""
+    try:
+        chat = await bot.get_chat(user_id)
+        return chat.full_name or ""
+    except Exception:
+        return ""
+
+
+async def in_supply_group(user_id: int) -> bool | None:
+    """Есть ли человек в группе снабжения. None — бот не смог проверить."""
+    try:
+        member = await bot.get_chat_member(GROUP_ID, user_id)
+    except Exception:
+        return None
+    return member.status not in ("left", "kicked")
+
+
+def group_mark(present: bool | None) -> str:
+    return " ⚠️ нет в группе" if present is False else ""
+
+
+def parse_admin_args(text: str) -> tuple[int | None, str]:
+    """'/addadmin 123456789 Гани' → (123456789, 'Гани'). ID может стоять и после имени."""
+    parts = (text or "").split(maxsplit=1)
+    rest = parts[1] if len(parts) > 1 else ""
+    m = re.search(r"(?<!\d)\d{5,15}(?!\d)", rest)
+    if not m:
+        return None, ""
+    name = (rest[:m.start()] + " " + rest[m.end():]).strip(" -—–,:")
+    return int(m.group()), " ".join(name.split())
+
+
+@dp.message(Command("admins"))
+async def cmd_admins(message: Message):
+    if not is_superadmin(message.from_user.id):
+        return
+    reload_admins()
+    text = "👑 <b>Суперадмины</b>\n"
+    for uid in SUPERADMIN_IDS:
+        name = await display_name(uid) or "—"
+        text += f"• {html.escape(name)} · <code>{uid}</code>{group_mark(await in_supply_group(uid))}\n"
+    text += "\n🛠 <b>Админы (ответственные за снабжение)</b>\n"
+    if _admins:
+        for uid, name in _admins.items():
+            text += f"• {html.escape(name)} · <code>{uid}</code>{group_mark(await in_supply_group(uid))}\n"
+    else:
+        text += "пока никого\n"
+    text += (
+        "\n➕ Добавить: <code>/addadmin ID Имя</code>\n"
+        "➖ Убрать: <code>/deladmin ID</code>\n"
+        "ID человек узнаёт командой /id в этом боте."
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@dp.message(Command("addadmin"))
+async def cmd_addadmin(message: Message):
+    if not is_superadmin(message.from_user.id):
+        return
+    user_id, name = parse_admin_args(message.text)
+    if user_id is None:
+        await message.answer(
+            "Напишите так: <code>/addadmin 123456789 Имя</code>\n"
+            "ID человек узнаёт командой /id в этом боте.",
+            parse_mode="HTML",
+        )
+        return
+    if is_superadmin(user_id):
+        await message.answer("Это суперадмин — у него и так все права.")
+        return
+
+    name = name or await display_name(user_id) or str(user_id)
+    add_admin(user_id, name, message.from_user.id)
+    reload_admins()
+
+    lines = [f"✅ <b>{html.escape(name)}</b> (<code>{user_id}</code>) — теперь ответственный за снабжение."]
+    try:
+        await bot.send_message(
+            user_id,
+            "👋 Вас добавили в <b>ответственные за снабжение</b>.\n"
+            "Теперь вам видны все заявки филиалов, вы можете брать их в работу и закрывать.\n"
+            "📖 Как работать — кнопка «📖 Инструкция».",
+            reply_markup=izzat_menu(),
+            parse_mode="HTML",
+        )
+        lines.append("📨 Ему пришло сообщение с меню.")
+    except Exception:
+        lines.append("📨 Написать ему не получилось: пусть откроет бота и нажмёт /start.")
+
+    present = await in_supply_group(user_id)
+    if present is False:
+        lines.append(
+            "⚠️ <b>Его нет в группе снабжения.</b> Добавьте его туда — заявки и кнопки "
+            "«Взять в работу» / «Отметить как решённую» есть только в группе."
+        )
+    elif present is None:
+        lines.append("ℹ️ Проверьте, что он есть в группе снабжения — заявки приходят туда.")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("deladmin"))
+async def cmd_deladmin(message: Message):
+    if not is_superadmin(message.from_user.id):
+        return
+    user_id, _ = parse_admin_args(message.text)
+    if user_id is None:
+        await message.answer(
+            "Напишите так: <code>/deladmin 123456789</code>\nСписок — /admins.",
+            parse_mode="HTML",
+        )
+        return
+    if is_superadmin(user_id):
+        await message.answer(
+            "Суперадмина командой не убрать — его ID записан в настройках бота "
+            "(переменная ADMIN_IDS на Railway или config.py)."
+        )
+        return
+
+    name = remove_admin(user_id)
+    reload_admins()
+    if name is None:
+        await message.answer(f"Админа с ID {user_id} нет. Список — /admins.")
+        return
+    try:
+        await bot.send_message(
+            user_id,
+            "Вы больше не ответственный за снабжение. Подавать заявки филиала можно как раньше.",
+            reply_markup=admin_menu(),
+        )
+    except Exception:
+        pass
+    await message.answer(
+        f"➖ <b>{html.escape(name)}</b> (<code>{user_id}</code>) больше не админ.\n"
+        "Если нужно — удалите его и из группы снабжения.",
+        parse_mode="HTML",
+    )
+
+
 # ================== ВЫБОР ФИЛИАЛА (КУРАТОР, ВНЕ FSM) ==================
 
-@dp.callback_query(F.data.startswith("branch_"), ~F.from_user.id.in_(IZZAT_IDS))
+@dp.callback_query(F.data.startswith("branch_"), lambda call: not is_admin(call.from_user.id))
 async def curator_choose_branch(call: CallbackQuery, state: FSMContext):
     if await state.get_state() is not None:
         return
@@ -791,9 +955,13 @@ async def export_excel(message: Message):
             r[7],
         ])
 
-    file_path = "export.xlsx"
-    wb.save(file_path)
-    await message.answer_document(FSInputFile(file_path), caption="📊 Экспорт всех заявок")
+    # в памяти, а не в общий файл: два админа могут выгружать одновременно
+    buf = io.BytesIO()
+    wb.save(buf)
+    await message.answer_document(
+        BufferedInputFile(buf.getvalue(), filename=f"zayavki_{datetime.now():%Y-%m-%d}.xlsx"),
+        caption="📊 Экспорт всех заявок",
+    )
 
 
 # ================== СМЕНА СТАТУСА В ГРУППЕ ==================
@@ -820,7 +988,10 @@ async def change_status(call: CallbackQuery):
         return
 
     status = "В обработке"
-    update_status(req_id, status)
+    if not take_request(req_id):
+        # другой ответственный успел нажать раньше — карточку он уже обновил
+        await call.answer("Эту заявку уже взял в работу другой ответственный", show_alert=True)
+        return
     actor = actor_name(call.from_user)
     await edit_card(
         call.message.chat.id,
@@ -953,20 +1124,32 @@ async def fallback(message: Message, state: FSMContext):
 
 async def setup_commands():
     """Меню команд «/» — только в личном чате: в группе команды не работают."""
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Главное меню"),
-            BotCommand(command="help", description="📖 Инструкция"),
-            BotCommand(command="filial", description="Сменить филиал"),
-            BotCommand(command="cancel", description="Отменить заявку, которую заполняю"),
-            BotCommand(command="id", description="Мой Telegram ID"),
-        ],
-        scope=BotCommandScopeAllPrivateChats(),
-    )
+    common = [
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="help", description="📖 Инструкция"),
+        BotCommand(command="filial", description="Сменить филиал"),
+        BotCommand(command="cancel", description="Отменить заявку, которую заполняю"),
+        BotCommand(command="id", description="Мой Telegram ID"),
+    ]
+    await bot.set_my_commands(common, scope=BotCommandScopeAllPrivateChats())
+    superadmin = common + [
+        BotCommand(command="admins", description="👑 Список админов"),
+        BotCommand(command="addadmin", description="👑 Добавить админа: ID Имя"),
+        BotCommand(command="deladmin", description="👑 Убрать админа: ID"),
+    ]
+    for uid in SUPERADMIN_IDS:
+        try:
+            await bot.set_my_commands(superadmin, scope=BotCommandScopeChat(chat_id=uid))
+        except Exception as e:
+            print(f"Меню суперадмина {uid} не обновлено (ещё не писал боту?): {e}")
 
 
 async def main():
     print("Bot starting…")
+    seed_admins(DEFAULT_ADMINS)
+    reload_admins()
+    print(f"Суперадмины: {SUPERADMIN_IDS}")
+    print(f"Админы: {_admins}")
     me = await bot.get_me()
     print(f"Logged in as @{me.username} (id={me.id})")
     try:
